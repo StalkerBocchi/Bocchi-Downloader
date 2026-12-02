@@ -29,7 +29,7 @@ jobs:
           tags: yaroslavgrud/bocchi-downloader-server-edition:latest
 
       - name: Docker Scout security scan
-        uses: docker/scout-action@e7e2a72bf1485d10a58f30696b6c513b261ce4fa
+        uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7
         with:
           command: cves
           image: yaroslavgrud/bocchi-downloader-server-edition:latest
