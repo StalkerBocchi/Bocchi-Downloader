@@ -226,6 +226,183 @@ curl -o /var/www/dashboard/index.html https://raw.githubusercontent.com/StalkerB
 > [!Warning]
 > Скрипт `deploy.sh` очищает директорию, из которой запускается, и пересоздаёт окружение. Запускайте его **только в пустой папке** — никогда из `/root/bocchi_bot`, иначе будут удалены venv дашборда и локальные правки.
 
+## ⬆️ Миграция на Glances 5.x (API версии 5)
+
+> [!Important]
+> Этот раздел нужен, только если вы обновили Glances до версии **5.0.0 или новее** (`glances --version` показывает `Glances API version: 5`), а дашборд собран под старое API. Симптомы: карточки показывают нули или NaN, «Непрерывный ритм» выводит сырой JSON, а запросы `curl http://127.0.0.1:61208/api/4/cpu` возвращают `{"detail":"Not Found"}`.
+
+### Что изменилось в API 5
+
+* Префикс всех эндпоинтов сменился с `/api/4/` на `/api/5/`;
+* Списковые ответы (`fs`, `network`) теперь завёрнуты в поле `data`: `{"data": [...]}`;
+* `uptime` возвращает объект вида `{"seconds": ..., "time_since_update": ...}`, а не число;
+* `fs_type` приходит в нижнем регистре (`squashfs`, а не `Squashfs`).
+
+### Автоматическая миграция (рекомендуется)
+
+Единый идемпотентный скрипт: правит три файла, делает бэкапы с меткой времени, рестартует сервис и проверяет всю цепочку. Можно запускать повторно — повторные запуски ничего не задвоят.
+
+Сохраните скрипт как `/root/migrate_dashboard.sh` и запустите:
+
+```bash
+nano /root/migrate_dashboard.sh   # вставить скрипт ниже, сохранить
+bash /root/migrate_dashboard.sh
+```
+
+```bash
+#!/usr/bin/env bash
+# ============================================================
+#  Миграция дашборда bocchi на Glances API 5
+#  Идемпотентна: безопасно запускать повторно.
+#  Бэкапы: <файл>.bak_<метка времени> рядом с оригиналом.
+# ============================================================
+set -u
+BASE='/root/bocchi_bot'
+STAMP=$(date +%Y%m%d_%H%M%S)
+
+echo "================== 1. МИГРАЦИЯ ФАЙЛОВ =================="
+python3 - <<'MIGRATION_EOF'
+import shutil, time
+
+BASE = '/root/bocchi_bot'
+STAMP = time.strftime('%Y%m%d_%H%M%S')
+changed = []
+
+def backup(path):
+    shutil.copy2(path, f'{path}.bak_{STAMP}')
+
+def patch(path, rules, label):
+    s = open(path, encoding='utf-8').read()
+    orig = s
+    for old, new in rules:
+        s = s.replace(old, new)
+    if s != orig:
+        backup(path)
+        open(path, 'w', encoding='utf-8').write(s)
+        changed.append(label)
+        print(f'[OK]   {label}: правки внесены')
+    else:
+        print(f'[SKIP] {label}: уже в целевом состоянии')
+
+# 1. FastAPI: декораторы и исходящие вызовы в Glances -> api/5
+patch(f'{BASE}/Dashboard_Endpoint.py', [
+    ('api/4', 'api/5'),
+], 'Dashboard_Endpoint.py')
+
+# 2. Фронтенд: версия API + новая структура ответов Glances 5
+patch(f'{BASE}/bocchi_dashboard.html', [
+    # версия API в генераторе URL
+    ('${API_BASE}/4/${endpoint}', '${API_BASE}/5/${endpoint}'),
+    # сеть: массив теперь в поле data
+    ("const iface = data.find(i => i.interface_name === 'ens3') || data[0];",
+     "const arr = Array.isArray(data) ? data : (data.data || []);\n"
+     "            const iface = arr.find(i => i.interface_name === 'ens3') || arr[0];"),
+    # диск: обход массива из поля data
+    ('for (const fs of data) {',
+     "const arr = Array.isArray(data) ? data : (data.data || []);\n"
+     "            for (const fs of arr) {"),
+    # диск: в API 5 fs_type приходит в нижнем регистре
+    ("if (type === 'Squashfs' || type === 'Tmpfs' || type === 'devtmpfs' || type === 'overlay' || mnt.startsWith('/snap/')) continue;",
+     "if (['squashfs','tmpfs','devtmpfs','overlay'].includes(type.toLowerCase()) || mnt.startsWith('/snap/')) continue;"),
+    # uptime: API 5 возвращает объект с полем seconds
+    ('parseUptimeToRussian(data);',
+     'parseUptimeToRussian(typeof data === "number" ? data : (data.seconds || 0));'),
+    # страховка от следов прошлых частичных правок
+    ('data.data.find', 'data.find'),
+], 'bocchi_dashboard.html')
+
+# 3. Документация
+patch(f'{BASE}/Readme_Dashboard.md', [
+    ('api/4', 'api/5'),
+], 'Readme_Dashboard.md')
+
+if not changed:
+    print('Файлы уже в целевом состоянии — миграция не потребовалась.')
+MIGRATION_EOF
+
+echo ""
+echo "================== 2. РЕСТАРТ СЕРВИСА =================="
+systemctl restart bocchi-dashboard
+sleep 4
+systemctl is-active bocchi-dashboard
+
+echo ""
+echo "================== 3. ПРОВЕРКА ЦЕПОЧКИ =================="
+fail=0
+
+echo "--- Glances напрямую (порт 61208) ---"
+r=$(curl -s http://127.0.0.1:61208/api/5/cpu | head -c 60)
+echo "cpu:    $r";   [[ "$r" == *total* ]] || fail=1
+
+r=$(curl -s http://127.0.0.1:61208/api/5/uptime | head -c 60)
+echo "uptime: $r";   [[ "$r" == *seconds* ]] || fail=1
+
+echo "--- Прокси FastAPI (порт 61211) ---"
+for ep in cpu uptime mem fs network; do
+  r=$(curl -s "http://127.0.0.1:61211/api/5/$ep" | head -c 60)
+  echo -e "$ep:\t$r"
+  if [[ "$r" == *"Unavailable"* || -z "$r" ]]; then fail=1; fi
+done
+
+echo "--- Через Nginx, как это делает браузер (порт 61209) ---"
+r=$(curl -s http://127.0.0.1:61209/api/5/cpu | head -c 60)
+echo "cpu:    $r";   [[ "$r" == *total* ]] || fail=1
+
+echo ""
+echo "================== 4. КОНТРОЛЬ ФАЙЛОВ =================="
+echo "Остатков api/4 в коде быть не должно:"
+grep -rn "api/4" "$BASE" --exclude-dir=venv --exclude-dir=__pycache__ --exclude="*.bak_*" && fail=1 || echo "(чисто)"
+echo "Ключевые правки фронта на месте (ожидается 2 / 1 / 1):"
+grep -c "Array.isArray(data)" "$BASE/bocchi_dashboard.html"
+grep -c 'data.seconds'        "$BASE/bocchi_dashboard.html"
+grep -c 'toLowerCase()'       "$BASE/bocchi_dashboard.html"
+
+echo ""
+if [ "$fail" -eq 0 ]; then
+  echo "================== ИТОГ: ВСЁ ОК =================="
+  echo "Миграция завершена. Осталось: Ctrl+F5 в браузере"
+  echo "(или вкладка инкогнито, чтобы сбросить кеш JS)."
+else
+  echo "=============== ИТОГ: ЕСТЬ ПРОБЛЕМЫ ==============="
+  echo "Найдены строки без живого JSON — см. вывод выше,"
+  echo "какой именно эндпоинт вернул ошибку или пустоту."
+fi
+```
+
+### Что именно меняет скрипт
+
+| Файл | Правка | Зачем |
+|---|---|---|
+| `Dashboard_Endpoint.py` | Все `api/4` → `api/5` (декораторы маршрутов и `f"{GLANCES}/api/4/..."`) | FastAPI должен и принимать запросы на `/api/5/...`, и ходить в Glances по новому префиксу |
+| `bocchi_dashboard.html` | `${API_BASE}/4/` → `${API_BASE}/5/` в `apiUrl()` | Фронтенд запрашивает те же публичные пути |
+| `bocchi_dashboard.html` | Разворачивание `data.data` в `fetchFs` и `fetchNetwork` | Списки теперь внутри поля `data` |
+| `bocchi_dashboard.html` | Сравнение `fs_type` без учёта регистра | В API 5 значения в нижнем регистре |
+| `bocchi_dashboard.html` | `parseUptimeToRussian(data.seconds)` с проверкой типа | `uptime` теперь объект |
+| `Readme_Dashboard.md` | Все `api/4` → `api/5` | Чтобы документация не сбивала с толку |
+
+> [!Warning]
+> После миграции **обязательно** `Ctrl+F5` на странице дашборда (или вкладка инкогнито): браузер держит старый JS в кеше и без жёсткой перезагрузки продолжит стучаться на `/api/4/` — метрики будут казаться сломанными, хотя сервер уже отвечает.
+
+### Критерии успеха
+
+* Скрипт завершается вердиктом «ИТОГ: ВСЁ ОК»;
+* Все пять эндпоинтов (`cpu`, `uptime`, `mem`, `fs`, `network`) на порту 61211 возвращают живой JSON;
+* На дашборде: CPU показывает реальную загрузку, ОЗУ — занято/свободно/всего, диск — не 0 GB, сеть — ненулевые KB/s (первый цикл обновления может дать 0 — скорость считается по разнице между двумя опросами), «Непрерывный ритм» — текстом, а не JSON.
+
+### Откат
+
+Бэкапы лежат рядом с оригиналами (`*.bak_<метка времени>`). Вернуть состояние до миграции:
+
+```bash
+cd /root/bocchi_bot
+cp Dashboard_Endpoint.py.bak_<метка> Dashboard_Endpoint.py
+cp bocchi_dashboard.html.bak_<метка> bocchi_dashboard.html
+systemctl restart bocchi-dashboard
+```
+
+> [!TIP]
+> После отката не забудьте и браузер: `Ctrl+F5`.
+
 ## 🙏 Благодарности
 
 *   [Glances](https://github.com/nicolargo/glances) — инструмент сбора метрик.
