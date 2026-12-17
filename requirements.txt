@@ -5,7 +5,7 @@ attrs==26.1.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 frozenlist==1.8.0
-idna==3.20
+idna==3.21
 multidict==7.2.1
 mutagen==1.48.1
 pillow==13.0.0
